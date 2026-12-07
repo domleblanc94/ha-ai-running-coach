@@ -25,9 +25,17 @@ headers = {'X-Ingress-Path': '/api/hassio_ingress/synthetic-session', 'X-Remote-
 def request(method,path,value=None,extra=None):
     req=urllib.request.Request(base+path,data=json.dumps(value).encode() if value is not None else None,
         headers={**headers,**(extra or {})},method=method)
-    with urllib.request.urlopen(req,timeout=10) as response:
-        data=response.read()
-        return response.status,data,response.headers
+    for attempt in range(10):
+        try:
+            with urllib.request.urlopen(req,timeout=10) as response:
+                data=response.read()
+                return response.status,data,response.headers
+        except urllib.error.HTTPError as error:
+            rejected=json.loads(error.read())
+            if error.code!=409 or rejected.get('error',{}).get('code')!='busy' or attempt==9:
+                raise
+            # Busy rejects admission before work; replay the exact same bytes.
+            time.sleep(.1)
 for attempt in range(30):
     try:
         status,data,response_headers=request('GET','/api/setup/status')
@@ -80,7 +88,14 @@ base='http://172.30.32.3:8100'
 headers={'Content-Type':'application/json','Authorization':'Bearer '+Path('/smoke-data/smoke-client-token').read_text()}
 def call(operation,data,kind='query',extra=None,target='/coach-chat/v2'):
     req=urllib.request.Request(base+target,data=json.dumps({'kind':kind,'operation':operation,'data':data}).encode(),headers={**headers,**(extra or {})})
-    with urllib.request.urlopen(req,timeout=10) as response:return json.load(response)
+    for attempt in range(10):
+        try:
+            with urllib.request.urlopen(req,timeout=10) as response:return json.load(response)
+        except urllib.error.HTTPError as error:
+            rejected=json.loads(error.read())
+            if error.code!=409 or rejected.get('error',{}).get('code')!='busy' or attempt==9:
+                raise
+            time.sleep(.1)
 if len(sys.argv)>1 and sys.argv[1] in ('rotated','revoked'):
     extra={'Authorization':'Bearer '+Path('/smoke-data/smoke-old-token').read_text()} if sys.argv[1]=='rotated' else None
     try: call('negotiate',{'version':2},'protocol',extra=extra)
