@@ -29,6 +29,8 @@ RUN python -m pip install --no-cache-dir -r /tmp/core-requirements.txt -r /tmp/a
 COPY core/ ./core/
 COPY core-pin.json ./
 COPY app/ ./app/
+# Reject an incomplete build context before starting native runtime smokes.
+RUN python -B -c "from app.canonical_host import load_core; load_core()"
 COPY --chmod=0755 run.sh /usr/local/bin/ai-running-coach
 
 EXPOSE 8099

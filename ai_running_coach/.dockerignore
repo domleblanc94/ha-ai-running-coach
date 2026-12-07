@@ -1,7 +1,5 @@
-core/.git*
-core/.github
-core/tests
-core/run_offline_tests.py
+# Keep every hash-pinned manifest member in the image.
+core/.git
 **/__pycache__
 **/*.pyc
 **/.pytest_cache
