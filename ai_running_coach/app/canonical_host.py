@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import signal
 import sys
 import threading
 import time
@@ -161,7 +162,7 @@ class NativeHost:
             else:
                 self._load_bridge()
         except Exception:
-            self.failure = 'Workspace ownership or canonical startup failed. Stop the old app before retrying; private files remain preserved.'
+            self.failure = 'Workspace ownership or canonical startup failed. Stop the prior owner. After an abrupt stop, wait at least two minutes and restart; private files remain preserved.'
 
     def close(self):
         self.bridge_enabled = False
@@ -600,10 +601,18 @@ class NativeHandler(BaseHTTPRequestHandler):
 
 def main(args):
     host = NativeHost(args.data_dir, development=args.dev)
+    def terminate(_signal, _frame):
+        # Supervisor/container stop must release the renewable writer lease.
+        # Abrupt SIGKILL still retains its fence until expiry; never force it.
+        raise KeyboardInterrupt
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         with NativeServer(('127.0.0.1' if args.dev else '0.0.0.0', args.port), host) as server:
             server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        host.close()
+        try:
+            host.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
