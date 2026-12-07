@@ -16,46 +16,164 @@ def cleanup(*args):
 TRUSTED = """
 import json
 import sys
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
-
 base = 'http://172.30.32.3:8099'
-headers = {'X-Ingress-Path': '/api/hassio_ingress/synthetic-session'}
+headers = {'X-Ingress-Path': '/api/hassio_ingress/synthetic-session', 'X-Remote-User-Id': 'synthetic-human'}
+def request(method,path,value=None,extra=None):
+    req=urllib.request.Request(base+path,data=json.dumps(value).encode() if value is not None else None,
+        headers={**headers,**(extra or {})},method=method)
+    with urllib.request.urlopen(req,timeout=10) as response:
+        data=response.read()
+        return response.status,data,response.headers
 for attempt in range(30):
     try:
-        with urllib.request.urlopen(urllib.request.Request(base + '/', headers=headers), timeout=2) as response:
-            assert response.status == 200 and response.read()
+        status,data,response_headers=request('GET','/api/setup/status')
         break
     except urllib.error.URLError:
-        if attempt == 29:
-            raise
+        if attempt==29: raise
         time.sleep(1)
-with urllib.request.urlopen(urllib.request.Request(base + '/api/status', headers=headers), timeout=5) as response:
-    assert response.status == 200
-    status = json.load(response)
-    cookie = response.headers['Set-Cookie'].split(';', 1)[0]
-asset = base + headers['X-Ingress-Path'] + '/assets/coach.js'
-with urllib.request.urlopen(urllib.request.Request(asset, headers=headers), timeout=5) as response:
-    assert response.status == 200 and response.read()
-if sys.argv[1] == 'create':
-    assert not status['profile_ready'] and not status['schedule']['enabled']
-    writes = {
-        '/api/profile': {'name': 'Synthetic Smoke Runner', 'days': ['Monday']},
-        '/api/schedule': {'enabled': False, 'time': '03:00', 'timezone': 'Europe/London'},
-    }
-    for route, values in writes.items():
-        request = urllib.request.Request(base + route, data=json.dumps(values).encode(), headers={
-            **headers, 'Content-Type': 'application/json', 'Cookie': cookie, 'X-Coach-CSRF': status['csrf'],
-        })
-        with urllib.request.urlopen(request, timeout=15) as response:
-            assert response.status == 200
+setup=json.loads(data)
+assert setup['stage'] in ('fresh','ready'),setup
+cookie=response_headers['Set-Cookie'].split(';',1)[0]
+headers.update({'Cookie':cookie,'Origin':base,'X-CSRF-Token':setup['csrf'],'Content-Type':'application/json'})
+if sys.argv[1]=='create':
+    assert setup['stage']=='fresh'
+    assert json.loads(request('POST','/api/setup/fresh',{'timezone':'UTC'})[1])['stage']=='ready'
+    envelope={'api_version':1,'request_id':'container-human-feedback','expected_revisions':{'report:human-report':0},
+        'payload':{'kind':'report','id':'human-report','data':{'date':'2026-12-05','comment':'Synthetic explicit native smoke feedback'}}}
+    assert json.loads(request('POST','/api/feedback',envelope)[1])['ok']
+    status,data,_=request('POST','/api/host/render',{'request_id':'container-render'})
+    assert status==202 and b'host-effect-' in data
+    status,replayed,_=request('POST','/api/host/render',{'request_id':'container-render'})
+    assert status==202 and json.loads(data)==json.loads(replayed)
+    enabled=json.loads(request('POST','/api/native/bridge/enable',{'allowed_origins':['http://172.30.32.3:8100'],'peer_networks':['172.30.32.4/32']})[1])
+    assert enabled['enabled'] and len(enabled['token'])>=32
+    Path('/smoke-data/smoke-client-token').write_text(enabled['token'])
+    assert 'token' not in json.loads(request('GET','/api/native/bridge/status')[1])
+elif sys.argv[1]=='verify':
+    assert setup['stage']=='ready'
+    reports=json.loads(request('GET','/api/reports')[1])['value']['items']
+    assert {row['id'] for row in reports}=={'human-report','mcp-report'}
+    rotated=json.loads(request('POST','/api/native/bridge/rotate',{})[1])
+    Path('/smoke-data/smoke-old-token').write_text(Path('/smoke-data/smoke-client-token').read_text())
+    Path('/smoke-data/smoke-client-token').write_text(rotated['token'])
 else:
-    assert status['profile_ready'] and not status['schedule']['enabled']
-    assert status['schedule']['timezone'] == 'Europe/London'
-    with urllib.request.urlopen(urllib.request.Request(base + '/api/profile', headers=headers), timeout=5) as response:
-        assert json.load(response)['name'] == 'Synthetic Smoke Runner'
+    revoked=json.loads(request('POST','/api/native/bridge/revoke',{})[1])
+    assert not revoked['enabled'] and 'token' not in revoked
+assert b'<html' in request('GET','/')[1].lower()
+assert request('GET',headers['X-Ingress-Path']+'/app.js')[1]
+assert json.loads(request('GET','/api/dashboard')[1])['ok']
+"""
 
+
+BRIDGE = """
+import json
+import sys
+import time
+from pathlib import Path
+import urllib.error
+import urllib.request
+base='http://172.30.32.3:8100'
+headers={'Content-Type':'application/json','Authorization':'Bearer '+Path('/smoke-data/smoke-client-token').read_text()}
+def call(operation,data,kind='query',extra=None,target='/coach-chat/v2'):
+    req=urllib.request.Request(base+target,data=json.dumps({'kind':kind,'operation':operation,'data':data}).encode(),headers={**headers,**(extra or {})})
+    with urllib.request.urlopen(req,timeout=10) as response:return json.load(response)
+if len(sys.argv)>1 and sys.argv[1] in ('rotated','revoked'):
+    extra={'Authorization':'Bearer '+Path('/smoke-data/smoke-old-token').read_text()} if sys.argv[1]=='rotated' else None
+    try: call('negotiate',{'version':2},'protocol',extra=extra)
+    except urllib.error.HTTPError as error: assert error.code==401
+    else: raise AssertionError('Old or revoked connector credential was accepted')
+    if sys.argv[1]=='revoked': raise SystemExit(0)
+for attempt in range(30):
+    try:
+        assert call('negotiate',{'version':2},'protocol')['protocol_version']==2
+        break
+    except urllib.error.URLError:
+        if attempt==29: raise
+        time.sleep(1)
+assert call('context',{})['ok']
+envelope={'api_version':1,'request_id':'container-mcp-feedback','expected_revisions':{'report:mcp-report':0},
+    'payload':{'kind':'report','id':'mcp-report','data':{'date':'2026-12-05','comment':'Synthetic explicit LAN connector feedback'}}}
+assert call('upsert',envelope,'command')['ok']
+for operation in ('apply_proposal','import_course','request_review','request_elevation'):
+    try: result=call(operation,{},'command')
+    except urllib.error.HTTPError as error: assert error.code==403
+    else: assert not result['ok']
+for extra,target in (({'Authorization':'Bearer incorrect'},'/coach-chat/v2'),({'Cookie':'forged'},'/coach-chat/v2'),({},'/api/session')):
+    try: call('context',{},extra=extra,target=target)
+    except urllib.error.HTTPError as error: assert error.code in (401,403,404)
+    else: raise AssertionError('Dedicated bridge admitted forbidden authentication/route')
+"""
+
+RESTORE = """
+from pathlib import Path
+import subprocess
+import sys
+sys.path.insert(0,'/opt/ai-running-coach/core')
+from multisport_coach.production_migration import create_preservation,restore_preservation
+from multisport_coach.host_runtime import HostRuntime
+from multisport_coach.storage import Database
+source=Path('/data/app/canonical/database.sqlite')
+bundle=Path('/data/app/smoke-preservation')
+# Container writer is stopped before this separate helper starts.
+create_preservation(source,bundle,source_quiesced=True)
+target=Path('/data/app/smoke-restore')
+restore_preservation(bundle,target)
+assert (target/'.offline').is_file()
+with HostRuntime(Database(target/'database.sqlite',installation_id='ha-local')) as runtime:
+    assert runtime._offline()
+print('Cold preservation and offline restore passed in native image')
+"""
+
+
+UPGRADE = """
+import json
+from pathlib import Path
+import sqlite3
+from unittest.mock import patch
+from app.canonical_host import NativeHost
+root=Path('/data/app/smoke-upgrade')
+workspace=root/'workspace'
+workspace.mkdir(parents=True)
+with sqlite3.connect(workspace/'ai_coach_master.sqlite') as connection:
+    connection.execute('CREATE TABLE activities(id INTEGER,type TEXT,source TEXT,distance_m REAL)')
+    connection.execute("INSERT INTO activities VALUES(1,'running','garmin_personal',0)")
+    connection.execute('CREATE TABLE unknown_history(value BLOB)')
+    connection.execute('INSERT INTO unknown_history VALUES(?)',(b'unknown-synthetic-bytes',))
+(workspace/'athlete.md').write_text(chr(10).join(['# Synthetic athlete','**Training Mode:** running','**Timezone:** UTC','**Heart Rate Zones:** Unknown','']))
+(workspace/'training_plan.json').write_text(json.dumps({'sessions':[]}))
+(workspace/'.env').write_text('COACH_PLANNING_MODE=economical'+chr(10))
+originals={path.name:path.read_bytes() for path in workspace.iterdir()}
+headers={'Host':'synthetic-ha','X-Remote-User-Id':'synthetic-human','X-Ingress-Path':'/api/hassio_ingress/synthetic'}
+with patch('requests.Session',side_effect=AssertionError('No external clients during native migration')):
+    host=NativeHost(root,start_workers=False)
+    try:
+        def call(method,path,payload=None):
+            response=host.handle(method,path,headers,json.dumps(payload).encode() if payload is not None else b'',peer='172.30.32.2')
+            value=json.loads(response.body)
+            assert response.status in (200,202),(path,response.status,value)
+            return value,response
+        status,response=call('GET','/api/setup/status')
+        assert status['stage']=='legacy'
+        headers.update({'Cookie':response.headers['Set-Cookie'].split(';',1)[0],'Origin':'http://synthetic-ha','X-CSRF-Token':status['csrf'],'Content-Type':'application/json'})
+        review,_=call('POST','/api/setup/prepare',{'source_stopped':True})
+        import time
+        for attempt in range(100):
+            if review['stage']!='preparing': break
+            time.sleep(.1)
+            review,_=call('GET','/api/setup/status')
+        assert review['stage']=='review' and host.runtime._offline(),review
+        checkpoint=review['review']
+        decisions={row['id']:row['payload']['allowed_dispositions'][0] for row in checkpoint['blockers']}
+        active,_=call('POST','/api/setup/activate',{'checkpoint':checkpoint['checkpoint'],'decisions':decisions,'old_scheduler_disabled':True,'mode':'low_token'})
+        assert active['stage']=='ready'
+        assert {path.name:path.read_bytes() for path in workspace.iterdir()}==originals
+    finally:
+        host.close()
+print('Native offline legacy preservation, review and activation passed')
 """
 
 UNTRUSTED = """
@@ -67,7 +185,7 @@ headers = {'X-Forwarded-For': '172.30.32.2', 'X-Ingress-Path': '/api/hassio_ingr
 try:
     urllib.request.urlopen(urllib.request.Request(base + '/', headers=headers), timeout=5)
 except urllib.error.HTTPError as error:
-    assert error.code == 403, error.code
+    assert error.code in (400,403), error.code
 else:
     raise AssertionError('Untrusted peer was admitted')
 """
@@ -120,14 +238,30 @@ def run(image, platform):
         for ip, probe in (("172.30.32.2", TRUSTED), ("172.30.32.4", UNTRUSTED)):
             docker(
                 "run", "--rm", *platform_flags, "--network", network, "--ip", ip,
+                "--mount", f"type=volume,source={volume},target=/smoke-data",
                 "--entrypoint", "python", image, "-c", probe, "create",
             )
         docker("exec", "--user", "10001:10001", service, "python", "-c", PERMISSIONS)
         docker("restart", service)
+        docker("run", "--rm", *platform_flags, "--network", network, "--ip", "172.30.32.4",
+            "--mount", f"type=volume,source={volume},target=/smoke-data",
+            "--entrypoint", "python", image, "-c", BRIDGE)
         docker(
             "run", "--rm", *platform_flags, "--network", network, "--ip", "172.30.32.2",
+            "--mount", f"type=volume,source={volume},target=/smoke-data",
             "--entrypoint", "python", image, "-c", TRUSTED, "verify",
         )
+        docker("run", "--rm", *platform_flags, "--network", network, "--ip", "172.30.32.4",
+            "--mount", f"type=volume,source={volume},target=/smoke-data", "--entrypoint", "python", image, "-c", BRIDGE, "rotated")
+        docker("run", "--rm", *platform_flags, "--network", network, "--ip", "172.30.32.2",
+            "--mount", f"type=volume,source={volume},target=/smoke-data", "--entrypoint", "python", image, "-c", TRUSTED, "revoke")
+        docker("run", "--rm", *platform_flags, "--network", network, "--ip", "172.30.32.4",
+            "--mount", f"type=volume,source={volume},target=/smoke-data", "--entrypoint", "python", image, "-c", BRIDGE, "revoked")
+        docker("stop", service)
+        docker("run", "--rm", *platform_flags, "--network", network, "--user", "10001:10001",
+            "--mount", f"type=volume,source={volume},target=/data", "--entrypoint", "python", image, "-c", RESTORE)
+        docker("run", "--rm", *platform_flags, "--network", network, "--user", "10001:10001",
+            "--mount", f"type=volume,source={volume},target=/data", "--entrypoint", "python", image, "-c", UPGRADE)
         print(f"Container smoke passed for {platform or 'native architecture'}")
     except Exception:
         subprocess.run(["docker", "logs", service], check=False)

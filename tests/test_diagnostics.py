@@ -4,7 +4,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
-import tempfile
+from fixture_cleanup import SharingRetryTemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +19,7 @@ PRIVATE = 'private-athlete-note-and-key-must-not-be-logged'
 
 class DiagnosticsTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = SharingRetryTemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.data = Path(temporary.name) / 'data'
         self.app = Runtime(self.data)

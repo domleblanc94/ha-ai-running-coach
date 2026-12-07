@@ -41,5 +41,8 @@ jobs:
             platform: linux/arm64
     steps:
       - uses: actions/checkout@v4
-      - run: docker build --platform ${{ matrix.platform }} -t coach-app:test ai_running_coach
+      - name: Build native candidate image
+        run: |
+          core_commit=$(python3 -c "import json; print(json.load(open('ai_running_coach/core-pin.json'))['commit'])")
+          docker build --platform ${{ matrix.platform }} --build-arg "BUILD_CORE_COMMIT=$core_commit" -t coach-app:test ai_running_coach
       - run: python3 scripts/smoke_container.py coach-app:test --platform ${{ matrix.platform }}

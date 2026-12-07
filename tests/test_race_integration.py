@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import tempfile
+from fixture_cleanup import SharingRetryTemporaryDirectory
 import threading
 import unittest
 
@@ -47,7 +47,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
 
 class RaceIntegrationTests(unittest.TestCase):
     def test_profile_only_upload_review_cache_invalid_retry_and_shared_budget(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with SharingRetryTemporaryDirectory() as temporary:
             app = Runtime(Path(temporary), core_dir=os.environ.get('COACH_TEST_CORE_DIR'))
             fake = ThreadingHTTPServer(('127.0.0.1', 0), ProviderHandler)
             fake.calls = []; fake.response = {}

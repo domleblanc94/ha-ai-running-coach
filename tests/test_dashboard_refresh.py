@@ -6,7 +6,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-import tempfile
+from fixture_cleanup import SharingRetryTemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
@@ -18,7 +18,7 @@ from ai_running_coach.app.storage import atomic_json
 
 class DashboardRefreshTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = SharingRetryTemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.app = Runtime(Path(directory.name))
         self.app.save_profile('**Athlete Name:** Synthetic athlete\n**Heart Rate Zones:** Not configured\n')

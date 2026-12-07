@@ -39,14 +39,15 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           version=${GITHUB_REF_NAME#image-v}
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]
+          python3 scripts/release_version.py "$version"
+          core_commit=$(python3 -c "import json; print(json.load(open('ai_running_coach/core-pin.json'))['commit'])")
           case "$ARCH" in
             amd64) hass_arch=amd64 ;;
             arm64) hass_arch=aarch64 ;;
             *) exit 1 ;;
           esac
           docker build --platform "linux/$ARCH" -t coach-app:release \
-            --build-arg "BUILD_ARCH=$hass_arch" --build-arg "BUILD_VERSION=$version" \
+            --build-arg "BUILD_ARCH=$hass_arch" --build-arg "BUILD_VERSION=$version" --build-arg "BUILD_CORE_COMMIT=$core_commit" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$version" ai_running_coach
@@ -57,6 +58,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${GITHUB_REF_NAME#image-v}
+          python3 scripts/release_version.py "$version"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag coach-app:release "$IMAGE:$version-$ARCH"
           docker push "$IMAGE:$version-$ARCH"
@@ -69,11 +71,15 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Publish the versioned multi-architecture manifest
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${GITHUB_REF_NAME#image-v}
+          python3 scripts/release_version.py "$version"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           if result=$(docker buildx imagetools inspect "$IMAGE:$version" 2>&1); then
             echo "Release image already exists. Use a new version."
@@ -93,15 +99,23 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
+          from pathlib import Path
           import subprocess
           import tempfile
 
           image = os.environ['IMAGE']
           version = os.environ['IMAGE_VERSION']
           revision = os.environ['GITHUB_SHA']
+          core_commit = json.loads(Path('ai_running_coach/core-pin.json').read_text())['commit']
           with tempfile.TemporaryDirectory(prefix='anonymous-registry-') as config:
               docker = ['docker', '--config', config]
-              index = json.loads(subprocess.check_output(docker + ['manifest', 'inspect', image + ':' + version]))
+              inspection = subprocess.check_output(docker + ['buildx', 'imagetools', 'inspect', image + ':' + version], text=True)
+              match = re.search(r'^Digest:\s+(sha256:[a-f0-9]{64})\s*$', inspection, re.MULTILINE)
+              assert match, 'Published image index digest is missing'
+              index_digest = match.group(1)
+              index_reference = image + '@' + index_digest
+              index = json.loads(subprocess.check_output(docker + ['manifest', 'inspect', index_reference]))
               platforms = {}
               for entry in index['manifests']:
                   platform = entry['platform']
@@ -118,9 +132,21 @@ jobs:
                   assert labels['org.opencontainers.image.revision'] == revision
                   assert labels['org.opencontainers.image.version'] == version
                   assert labels['io.hass.version'] == version
+                  assert labels['io.coach.core.commit'] == core_commit
                   assert labels['io.hass.type'] == 'app'
                   assert labels['io.hass.arch'] == {'amd64': 'amd64', 'arm64': 'aarch64'}[arch]
                   platforms[arch] = entry['digest']
               assert set(platforms) == {'amd64', 'arm64'}
+              Path('image-index-inspection.txt').write_text(inspection)
+              Path('image-index.json').write_text(json.dumps(index, indent=2) + chr(10))
+              Path('image-provenance.json').write_text(json.dumps({'image':image,'version':version,'ha_revision':revision,'core_commit':core_commit,'index_digest':index_digest,'index_reference':index_reference,'platform_digests':platforms},indent=2)+chr(10))
           print('Anonymous pulls and image labels verified for linux/amd64 and linux/arm64.')
           PY
+      - name: Save immutable image provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-provenance
+          path: |
+            image-provenance.json
+            image-index-inspection.txt
+            image-index.json

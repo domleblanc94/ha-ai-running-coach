@@ -551,30 +551,13 @@ class CoachHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    from .runtime import Runtime
-    from .chat_bridge import ChatBridgeServer
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dev", action="store_true", help="Permit local browser access on 127.0.0.1.")
     parser.add_argument("--port", type=int, default=8099)
     parser.add_argument("--data-dir", type=Path, default=Path("/data"))
     args = parser.parse_args()
-    runtime = Runtime(args.data_dir)
-    stop = threading.Event()
-    worker = threading.Thread(target=runtime.run_worker, args=(stop,), daemon=True)
-    bind = "127.0.0.1" if args.dev else "0.0.0.0"
-    with CoachServer((bind, args.port), runtime, args.dev) as server, ChatBridgeServer((bind, 8100), runtime) as bridge:
-        bridge_thread = threading.Thread(target=bridge.serve_forever, daemon=True)
-        bridge_thread.start()
-        worker.start()
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            stop.set()
-            bridge.shutdown()
-            bridge_thread.join(timeout=5)
+    from .canonical_host import main as canonical_main
+    canonical_main(args)
 
 
 if __name__ == "__main__":

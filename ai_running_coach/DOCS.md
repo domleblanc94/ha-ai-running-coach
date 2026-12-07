@@ -1,3 +1,13 @@
+# Canonical prerelease setup and migration
+
+For this branch, start with the [canonical app instructions](../README.md) and the linked migration/connector guides. Open Web UI through HA, complete fresh setup or preservation/review of stopped legacy data, review source/model budgets and activate a single canonical owner. Desktop connector credentials are generated/rotated/revoked in authenticated Settings; no shell configuration is required.
+
+Keep a verified cold backup and exact previous image. Saved reads do not contact external services. Optional map tiles are off by default. Current private-installation migration and physical-device acceptance require separate verification.
+
+## Historical pre-canonical guide
+
+The remaining guide describes older releases; automatic enrichment and earlier installation evidence must not be treated as canonical candidate behavior.
+
 # AI Multisport Coach
 
 **Version 1.7.0** is the community release of AI Multisport Coach for Home Assistant. It serves one athlete and opens its setup and private dashboard through Home Assistant ingress.
