@@ -10,6 +10,9 @@ arch:
 startup: application
 boot: manual
 stage: experimental
+# This storage/ownership boundary always requires a manual update.
+breaking_versions:
+  - "2.0.0rc1"
 init: true
 timeout: 90
 ingress: true
