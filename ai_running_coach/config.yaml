@@ -1,5 +1,5 @@
 name: AI Multisport Coach
-version: "2.0.0rc1"
+version: "2.0.0rc2"
 image: ghcr.io/domleblanc94/ha-ai-running-coach
 slug: ai_running_coach
 description: "Personal AI running, cycling, swimming and triathlon coach with a private dashboard"
@@ -13,6 +13,7 @@ stage: experimental
 # This storage/ownership boundary always requires a manual update.
 breaking_versions:
   - "2.0.0rc1"
+  - "2.0.0rc2"
 init: true
 timeout: 90
 ingress: true
