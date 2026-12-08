@@ -1,6 +1,6 @@
 # AI Multisport Coach for Home Assistant — canonical prerelease
 
-**2.0.0rc2** is a breaking canonical prerelease. Verify migration of your current installation before enabling the new writer. Use only the exact reviewed candidate source/image after its native amd64/aarch64 CI and anonymous-pull evidence are complete. Published version metadata remains authoritative; this branch is not a stable-release claim. Install or update manually.
+**2.0.0rc3** is a breaking canonical prerelease. Verify migration of your current installation before enabling the new writer. Use only the exact reviewed candidate source/image after its native amd64/aarch64 CI and anonymous-pull evidence are complete. Published version metadata remains authoritative; this branch is not a stable-release claim. Install or update manually.
 
 The app starts the canonical setup/migration interface through HA ingress. A known HA user is required for setup writes. Fresh setup defaults to Advanced mode; Low-token keeps the same detailed canonical database while reducing model context. Existing legacy data opens a preservation/review workflow with durable preparation status, blockers and explicit handoff. Stop the prior scheduler/workers, keep a verified cold backup and the previous exact image, review the checkpoint, then activate one canonical writer. Do not overwrite or discard the old files.
 
