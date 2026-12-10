@@ -17,12 +17,13 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_breaking_candidate_metadata_requires_manual_update(self):
         config = (Path(__file__).resolve().parents[1] / 'ai_running_coach' / 'config.yaml').read_text()
         version = re.search(r'^version: "([^"]+)"$', config, re.MULTILINE).group(1)
-        self.assertEqual(release.validate_version(version), '2.0.0rc3')
+        self.assertEqual(release.validate_version(version), '2.0.0rc4')
         self.assertRegex(config, r'(?m)^stage: experimental$')
         breaking = re.search(r'(?m)^breaking_versions:\n((?:[ \t]+[^\n]*\n)+)', config).group(1)
         self.assertIn(version, re.findall(r'- "([^"]+)"', breaking))
         self.assertIn('2.0.0rc1', re.findall(r'- "([^"]+)"', breaking))
         self.assertIn('2.0.0rc2', re.findall(r'- "([^"]+)"', breaking))
+        self.assertIn('2.0.0rc3', re.findall(r'- "([^"]+)"', breaking))
 
     def test_malformed_and_unbounded_versions_are_rejected(self):
         for value in ('v2.0.0','2.0','2.0.0rc0','2.0.0rc01','2.0.0RC1','2.0.0rc10000','01.0.0',
