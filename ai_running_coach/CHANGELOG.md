@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0rc5
+
+- Keep writer lease renewal responsive while verifying preserved archives; retain fencing and report redacted ownership-failure reasons.
+- Exit a failed writer cleanly and expose unhealthy status to the Home Assistant watchdog so it can restart the app.
+- Save desktop bridge peer settings while preserving the existing pairing, with explicit replacement, human authorization, revision checks and audit records.
+- Keep pending training reviews visible in the compact training view.
+- Preserve the manual update boundary for release candidates rc1 through rc5.
+
 ## 1.7.0
 
 - Add an explicit one-activity Garmin detail import in Coach chat for an activity already saved from the same bound account. Import available original FIT sensor records, laps and recorded activity HR-zone evidence using the private Garmin connection, with bounded requests and no coaching call or daily-sync freshness change.

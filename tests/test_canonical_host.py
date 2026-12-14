@@ -52,6 +52,19 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(value['stage'], 'ready')
         return headers
 
+    def test_failed_runtime_is_unhealthy_without_disclosing_workspace_details(self):
+        self.fresh()
+        for peer in ('127.0.0.1', INGRESS_PEER):
+            self.assertEqual(self.request('GET', '/healthz', peer=peer)[0].status, 200)
+        self.host.runtime._mark_failed('lease_check', StorageError('busy', {'lease_state': 'expired', 'secret': 'SYNTHETIC-SECRET'}))
+        for peer in ('127.0.0.1', INGRESS_PEER):
+            result, value = self.request('GET', '/healthz', peer=peer)
+            self.assertEqual(result.status, 503)
+            self.assertEqual(value, {'ok': False, 'canonical': True})
+        self.assertEqual(self.host.status()['stage'], 'failed')
+        self.assertNotIn('SYNTHETIC-SECRET', str(self.host.status()))
+        self.assertNotEqual(self.request('GET', '/healthz', peer='192.0.2.1')[0].status, 200)
+
     def legacy(self):
         workspace = self.data / 'workspace'
         workspace.mkdir()
@@ -250,15 +263,129 @@ class NativeHostTests(unittest.TestCase):
         self.assertNotIn(token, result.body.decode())
         _, rotated = self.request('POST', '/api/native/bridge/rotate', {}, headers)
         self.assertNotEqual(rotated['token'], token)
+        self.assertEqual(rotated['revision'], enabled['revision'] + 1)
         self.assertEqual(bridge(token), 401)
         self.assertEqual(bridge(rotated['token']), 200)
         _, revoked = self.request('POST', '/api/native/bridge/revoke', {}, headers)
         self.assertFalse(revoked['enabled'])
+        self.assertEqual(revoked['revision'], rotated['revision'] + 1)
         self.assertNotIn('token', revoked)
         self.assertEqual(bridge(rotated['token']), 401)
         with self.host.runtime.database.read() as tx:
             self.assertNotIn(token, json.dumps(tx.vector()))
         self.assertEqual(self.request('GET', '/', headers=headers)[0].status, 200)
+
+    def test_bridge_settings_preserve_key_and_update_live_narrow_policy(self):
+        headers = self.fresh()
+        original = {'allowed_origins': ['http://192.168.1.10:8100'], 'peer_networks': ['192.168.1.20/32']}
+        _, enabled = self.request('POST', '/api/native/bridge/enable', original, headers)
+        token_path = self.data / 'canonical-bridge.token'
+        token_bytes, token_stat = token_path.read_bytes(), token_path.stat()
+        listener, thread = self.host.bridge_server, self.host.bridge_thread
+        payload = dict(original, peer_networks=['192.168.1.21/32'], expected_revision=enabled['revision'])
+        result, saved = self.request('POST', '/api/native/bridge/settings', payload, headers)
+        self.assertEqual(result.status, 200, saved)
+        self.assertEqual(saved['revision'], enabled['revision'] + 1)
+        self.assertTrue(saved['enabled'])
+        self.assertNotIn('token', saved)
+        self.assertNotIn(enabled['token'], result.body.decode())
+        self.assertEqual(token_path.read_bytes(), token_bytes)
+        self.assertEqual(token_path.stat().st_mtime_ns, token_stat.st_mtime_ns)
+        self.assertIs(self.host.bridge_server, listener)
+        self.assertIs(self.host.bridge_thread, thread)
+        request_headers = {'Host': '192.168.1.10:8100', 'Authorization': 'Bearer ' + enabled['token'], 'Content-Type': 'application/json'}
+        body = json.dumps({'kind': 'protocol', 'operation': 'negotiate', 'data': {'version': 2}}).encode()
+        self.assertEqual(self.host.bridge_router.handle('POST', '/coach-chat/v2', request_headers, body, peer='192.168.1.20').status, 403)
+        self.assertEqual(self.host.bridge_router.handle('POST', '/coach-chat/v2', request_headers, body, peer='192.168.1.21').status, 200)
+        self.assertEqual(self.host.bridge_router.handle('POST', '/api/native/bridge/settings', request_headers, body, peer='192.168.1.21').status, 404)
+        with self.host.runtime.database.read() as tx:
+            audits = tx.list('host_bridge_settings_audit', 'ha-athlete')
+        self.assertEqual(len(audits), 1)
+        self.assertEqual(audits[0]['payload']['actor'], 'ha-user:known-administrator')
+        self.assertTrue(audits[0]['payload']['key_preserved'])
+        self.assertNotIn(enabled['token'], json.dumps(audits))
+        self.assertEqual(json.loads((self.data / 'canonical-bridge.json').read_text())['revision'], saved['revision'])
+        # Rejected replay leaves the complete policy and credential untouched.
+        snapshot = (self.data / 'canonical-bridge.json').read_bytes()
+        self.assertEqual(self.request('POST', '/api/native/bridge/settings', payload, headers)[0].status, 409)
+        self.assertEqual((self.data / 'canonical-bridge.json').read_bytes(), snapshot)
+        self.assertEqual(token_path.read_bytes(), token_bytes)
+        self.assertEqual(token_path.stat().st_mtime_ns, token_stat.st_mtime_ns)
+
+    def test_bridge_settings_reject_invalid_scope_authority_and_activation(self):
+        from dataclasses import replace
+        headers = self.fresh()
+        config = {'allowed_origins': ['http://127.0.0.1:8100'], 'peer_networks': ['127.0.0.1/32']}
+        _, enabled = self.request('POST', '/api/native/bridge/enable', config, headers)
+        payload = dict(config, expected_revision=enabled['revision'])
+        snapshot = (self.data / 'canonical-bridge.json').read_bytes()
+        token_path = self.data / 'canonical-bridge.token'
+        token, stamp = token_path.read_bytes(), token_path.stat().st_mtime_ns
+        for changes in ({'peer_networks': ['0.0.0.0/0']}, {'peer_networks': ['8.8.8.8/32']},
+                        {'peer_networks': ['192.168.1.20/24']}, {'peer_networks': []},
+                        {'allowed_origins': ['http://example.com:8100/path']}, {'enabled': True},
+                        {'token': 'synthetic-unaccepted-key'}, {'expected_revision': True}):
+            result, _ = self.request('POST', '/api/native/bridge/settings', dict(payload, **changes), headers)
+            self.assertEqual(result.status, 400, changes)
+        for unsafe in (dict(headers, **{'X-CSRF-Token': 'invalid'}), dict(headers, Origin='https://foreign.example'),
+                       {key: value for key, value in headers.items() if key != 'Cookie'}):
+            self.assertIn(self.request('POST', '/api/native/bridge/settings', payload, unsafe)[0].status, (400, 401, 403))
+        principal = self.host.identity.session({key.lower(): value for key, value in headers.items()}, '/api/hassio_ingress/synthetic', 'known-administrator')[0].principal
+        with self.assertRaises(StorageError) as denied:
+            self.host.bridge_action('settings', payload, replace(principal, role='mcp'))
+        self.assertEqual(denied.exception.code, 'forbidden')
+        self.assertEqual((self.data / 'canonical-bridge.json').read_bytes(), snapshot)
+        self.assertEqual((token_path.read_bytes(), token_path.stat().st_mtime_ns), (token, stamp))
+        _, revoked = self.request('POST', '/api/native/bridge/revoke', {}, headers)
+        self.assertEqual(self.request('POST', '/api/native/bridge/settings', dict(payload, expected_revision=revoked['revision']), headers)[0].status, 409)
+        self.assertFalse(self.host.bridge_enabled)
+        self.assertEqual(token_path.read_bytes(), b'')
+
+    def test_bridge_legacy_revision_and_settings_failure_leave_old_policy(self):
+        headers = self.fresh()
+        config = {'allowed_origins': ['http://127.0.0.1:8100'], 'peer_networks': ['127.0.0.1/32']}
+        self.request('POST', '/api/native/bridge/enable', config, headers)
+        # Existing releases stored these three fields with no revision.
+        legacy = dict(config, enabled=True)
+        (self.data / 'canonical-bridge.json').write_text(json.dumps(legacy))
+        self.host._load_bridge()
+        self.assertEqual(self.host.bridge_status()['revision'], 0)
+        token_path = self.data / 'canonical-bridge.token'
+        token, stamp = token_path.read_bytes(), token_path.stat().st_mtime_ns
+        router = self.host.bridge_router
+        payload = dict(config, expected_revision=0)
+        with patch('multisport_coach.storage.database.Transaction.put', side_effect=StorageError('unavailable')):
+            self.assertEqual(self.request('POST', '/api/native/bridge/settings', payload, headers)[0].status, 409)
+        self.assertIs(self.host.bridge_router, router)
+        self.assertEqual(json.loads((self.data / 'canonical-bridge.json').read_text()), legacy)
+        with patch('app.canonical_host.atomic_json', side_effect=OSError('synthetic write failure')):
+            self.assertEqual(self.request('POST', '/api/native/bridge/settings', payload, headers)[0].status, 409)
+        self.assertIs(self.host.bridge_router, router)
+        self.assertEqual(json.loads((self.data / 'canonical-bridge.json').read_text()), legacy)
+        self.assertEqual((token_path.read_bytes(), token_path.stat().st_mtime_ns), (token, stamp))
+        result, saved = self.request('POST', '/api/native/bridge/settings', payload, headers)
+        self.assertEqual(result.status, 200, saved)
+        self.assertEqual(saved['revision'], 1)
+
+    def test_failed_runtime_prevents_settings_publish_after_audit(self):
+        from multisport_coach.storage.database import Transaction
+        headers = self.fresh()
+        config = {'allowed_origins': ['http://127.0.0.1:8100'], 'peer_networks': ['127.0.0.1/32']}
+        _, enabled = self.request('POST', '/api/native/bridge/enable', config, headers)
+        policy_path, token_path = self.data / 'canonical-bridge.json', self.data / 'canonical-bridge.token'
+        policy, token = policy_path.read_bytes(), token_path.read_bytes()
+        router = self.host.bridge_router
+        original_put = Transaction.put
+        def fail_after_audit(tx, *args, **kwargs):
+            result = original_put(tx, *args, **kwargs)
+            if args[0] == 'host_bridge_settings_audit':
+                self.host.runtime._mark_failed('synthetic_failure', StorageError('unavailable'))
+            return result
+        with patch.object(Transaction, 'put', fail_after_audit):
+            self.assertEqual(self.request('POST', '/api/native/bridge/settings', dict(config, expected_revision=enabled['revision']), headers)[0].status, 409)
+        self.assertEqual(policy_path.read_bytes(), policy)
+        self.assertEqual(token_path.read_bytes(), token)
+        self.assertIs(self.host.bridge_router, router)
 
     def test_malformed_optional_bridge_does_not_prevent_ingress(self):
         self.fresh()

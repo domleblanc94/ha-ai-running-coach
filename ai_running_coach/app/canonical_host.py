@@ -201,7 +201,7 @@ class NativeHost:
 
     def bridge_status(self):
         return {'ok': True, 'enabled': self.bridge_enabled, 'configured': self.bridge_enabled and self._bridge_token() is not None,
-            'port': 8100, 'allowed_origins': self.bridge_config.get('allowed_origins', []),
+            'port': 8100, 'revision': self.bridge_config.get('revision', 0), 'allowed_origins': self.bridge_config.get('allowed_origins', []),
             'peer_networks': self.bridge_config.get('peer_networks', []), 'code': self.bridge_error or ('enabled' if self.bridge_enabled else 'disabled'),
             'message': 'Review the connector host and private network settings, then enable or rotate the token.' if self.bridge_error else None}
 
@@ -219,8 +219,10 @@ class NativeHost:
     def _bridge_adapter(self, config):
         from multisport_coach.host_transport import PrivateLANBridge
         from multisport_coach.domain import Principal
-        if not isinstance(config, dict) or set(config) != {'enabled', 'allowed_origins', 'peer_networks'} or type(config['enabled']) is not bool:
+        if not isinstance(config, dict) or set(config) - {'enabled', 'allowed_origins', 'peer_networks', 'revision'} or not {'enabled', 'allowed_origins', 'peer_networks'} <= set(config) or type(config['enabled']) is not bool:
             raise ValueError('Invalid connector configuration')
+        if type(config.get('revision', 0)) is not int or config.get('revision', 0) < 0:
+            raise ValueError('Invalid connector revision')
         origins, networks = config['allowed_origins'], config['peer_networks']
         if not isinstance(origins, list) or not 1 <= len(origins) <= 16 or not isinstance(networks, list):
             raise ValueError('Invalid connector scope')
@@ -282,21 +284,50 @@ class NativeHost:
             self.bridge_error = 'connector_configuration_needs_review'
             # Optional connector failure never prevents authenticated ingress UI.
 
-    def bridge_action(self, action, payload):
+    def bridge_action(self, action, payload, principal):
         from multisport_coach.storage import StorageError
+        from multisport_coach.host_config import HostConfiguration
+        self.runtime.check_active()
+        HostConfiguration(self.runtime.database).authorize(principal, human=True)
         with self.lock:
+            revision = self.bridge_config.get('revision', 0)
+            if action == 'settings':
+                if set(payload) != {'allowed_origins', 'peer_networks', 'expected_revision'} or type(payload['expected_revision']) is not int:
+                    raise StorageError('invalid_input')
+                if payload['expected_revision'] != revision:
+                    raise StorageError('stale_revision')
+                # Policy saving cannot activate a disabled connector or replace a missing key.
+                if not self.bridge_enabled or self.bridge_config.get('enabled') is not True or self._bridge_token() is None:
+                    raise StorageError('not_ready')
+                config = {'enabled': True, 'allowed_origins': payload['allowed_origins'],
+                    'peer_networks': payload['peer_networks'], 'revision': revision + 1}
+                adapter = self._bridge_adapter(config)
+                audit = {'actor': principal.actor_id, 'action': 'settings_save_intent', 'key_preserved': True,
+                    'previous_revision': revision, 'revision': revision + 1,
+                    'previous_allowed_origins': self.bridge_config['allowed_origins'],
+                    'previous_peer_networks': self.bridge_config['peer_networks'],
+                    'allowed_origins': config['allowed_origins'], 'peer_networks': config['peer_networks']}
+                # Commit the secret-free intent before publishing the policy. A failed
+                # file write leaves an audited attempt and the previous live policy.
+                with self.runtime.database.transaction(self.runtime.lease) as tx:
+                    tx.put('host_bridge_settings_audit', 'bridge-settings-' + uuid.uuid4().hex, principal.athlete_id, audit, 0)
+                self.runtime.check_active()
+                atomic_json(self.data / 'canonical-bridge.json', config)
+                self.bridge_config, self.bridge_router = config, adapter
+                self.bridge_error = None
+                return self.bridge_status()
             if action == 'revoke' and payload == {}:
                 self.bridge_enabled = False
                 self.bridge_router = None
-                config = dict(self.bridge_config, enabled=False)
+                config = dict(self.bridge_config, enabled=False, revision=revision + 1)
                 atomic_json(self.data / 'canonical-bridge.json', config)
                 atomic_write(self.data / 'canonical-bridge.token', b'')
                 self.bridge_config, self.bridge_error = config, None
                 return self.bridge_status()
             if action == 'enable' and set(payload) == {'allowed_origins', 'peer_networks'}:
-                config = dict(payload, enabled=True)
+                config = dict(payload, enabled=True, revision=revision + 1)
             elif action == 'rotate' and payload == {} and self.bridge_config.get('allowed_origins'):
-                config = dict(self.bridge_config, enabled=True)
+                config = dict(self.bridge_config, enabled=True, revision=revision + 1)
             else:
                 raise StorageError('invalid_input')
             adapter = self._bridge_adapter(config)  # Validate before persisting.
@@ -320,6 +351,8 @@ class NativeHost:
         if self.failure:
             return {'stage': 'failed', 'message': self.failure}
         if self.runtime is not None:
+            if self.runtime._failed.is_set():
+                return {'stage': 'failed', 'message': 'The workspace stopped safely after an ownership check failed. Restart the app; saved data is preserved.'}
             with self.runtime.database.read() as tx:
                 state = tx.get('migration_state', 'migration-state')
                 plans = tx.list('plan', 'ha-athlete', limit=1000) if state else []
@@ -423,8 +456,9 @@ class NativeHost:
     def handle(self, method, target, headers, body=b'', *, peer='127.0.0.1'):
         from multisport_coach.host_transport import HTTPRouter, HTTPResponse, TrustedHAIngress, _json as parse_json
         headers = {key.lower(): value for key, value in headers.items()}
-        if method == 'GET' and target == '/healthz' and peer == '127.0.0.1':
-            return _json({'ok': True, 'canonical': True})
+        if method == 'GET' and target == '/healthz' and peer in {'127.0.0.1', INGRESS_PEER}:
+            healthy = self.failure is None and (self.runtime is None or not self.runtime._failed.is_set())
+            return _json({'ok': healthy, 'canonical': True}, 200 if healthy else 503)
         try:
             if len(target) > 8192 or len(headers) > 64 or sum(len(k) + len(v) for k, v in headers.items()) > 16384:
                 return _error('invalid_input', 413)
@@ -472,7 +506,7 @@ class NativeHost:
                 if not isinstance(payload, dict):
                     return _error('invalid_input', 400)
                 action = path.rsplit('/', 1)[-1]
-                return _json(self.runtime.command(lambda service: self.bridge_action(action, payload)))
+                return _json(self.runtime.command(lambda service: self.bridge_action(action, payload, session.principal)))
             if method == 'POST' and path.startswith('/api/setup/'):
                 if parts.query or origin is None or not hmac.compare_digest(headers.get('x-csrf-token', ''), session.csrf_token):
                     return _error('forbidden')
@@ -507,6 +541,11 @@ class NativeHost:
 
 class NativeServer(ThreadingHTTPServer):
     daemon_threads = True
+    def service_actions(self):
+        # Main serving thread exits through main's finally: close listeners,
+        # join bounded workers, and release the prior owner before a new process.
+        if self.host.runtime is not None and self.host.runtime._failed.is_set():
+            raise SystemExit(2)
     def __init__(self, address, host):
         if host.identity.development and address[0] != '127.0.0.1':
             raise ValueError('Development mode requires loopback')
