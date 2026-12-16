@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.0rc6
+
+- Show all saved synced activities with paginated history and full stored activity evidence.
+- Review newly synced recorded activities during daily coaching and retain a visible saved review, including days when no plan change is warranted.
+- Preserve the manual update boundary for release candidates rc1 through rc6.
+
 ## 2.0.0rc5
 
 - Keep writer lease renewal responsive while verifying preserved archives; retain fencing and report redacted ownership-failure reasons.
